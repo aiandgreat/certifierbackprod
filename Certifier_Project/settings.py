@@ -104,6 +104,10 @@ GOOGLE_OAUTH_REDIRECT_URI = os.getenv(
     'https://certifier-backend-b2ne.onrender.com/api/auth/google/callback/',
 )
 
+# ================= QR / VERIFICATION SETTINGS =================
+QR_ENCODE_MODE = os.getenv('QR_ENCODE_MODE', 'certificate_id')
+VERIFICATION_BASE_URL = os.getenv('VERIFICATION_BASE_URL', '')
+
 MIDDLEWARE = [
     'corsheaders.middleware.CorsMiddleware',
     'django.middleware.security.SecurityMiddleware',
