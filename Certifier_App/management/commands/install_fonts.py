@@ -3,12 +3,14 @@ from django.conf import settings
 import os
 from urllib.request import urlopen, Request
 
-# Google Fonts raw URLs for Poppins variants (woff2/ttf fallback)
+# Google Fonts & Open Source raw URLs for font variants
 FONT_SOURCES = {
     'Poppins-Regular.ttf': 'https://github.com/google/fonts/raw/main/ofl/poppins/Poppins-Regular.ttf',
     'Poppins-Bold.ttf': 'https://github.com/google/fonts/raw/main/ofl/poppins/Poppins-Bold.ttf',
     'Poppins-Italic.ttf': 'https://github.com/google/fonts/raw/main/ofl/poppins/Poppins-Italic.ttf',
     'Poppins-BoldItalic.ttf': 'https://github.com/google/fonts/raw/main/ofl/poppins/Poppins-BoldItalic.ttf',
+    'BebasNeue-Regular.ttf': 'https://github.com/google/fonts/raw/main/ofl/bebasneue/BebasNeue-Regular.ttf',
+    'BebasNeue-Bold.ttf': 'https://raw.githubusercontent.com/dharmatype/Bebas-Neue/master/fonts/BebasNeue(2014)ByFontFabric/BebasNeue-Bold.ttf',
 }
 
 
