@@ -1,7 +1,9 @@
 import csv
 import hashlib
+import logging
 import uuid
 import threading
+from datetime import date, datetime
 from django.http import FileResponse, HttpResponseRedirect
 from django.shortcuts import get_object_or_404
 from django.urls import reverse
@@ -38,6 +40,63 @@ from django.views.decorators.clickjacking import xframe_options_exempt
 import secrets
 
 User = get_user_model()
+logger = logging.getLogger(__name__)
+
+
+def _decode_csv_bytes(raw_bytes):
+    """Decode uploaded CSV bytes, handling UTF-8 BOM and Excel cp1252/latin-1 encodings."""
+    for encoding in ('utf-8-sig', 'cp1252', 'latin-1'):
+        try:
+            return raw_bytes.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw_bytes.decode('utf-8', errors='replace')
+
+
+def _normalize_csv_row(row):
+    """Normalize CSV row keys (strip BOM/whitespace, lowercase, spaces->underscores) and values."""
+    normalized = {}
+    for k, v in row.items():
+        if k is None:
+            continue
+        clean_key = k.lstrip('\ufeff').strip().lower().replace(' ', '_')
+        clean_val = v.strip() if isinstance(v, str) else ('' if v is None else str(v).strip())
+        normalized[clean_key] = clean_val
+    return normalized
+
+
+def _parse_date_issued(raw_value):
+    """Parse common date formats (ISO, Excel MM/DD/YYYY, Month DD, YYYY, etc.) into YYYY-MM-DD."""
+    if isinstance(raw_value, datetime):
+        return raw_value.date().isoformat()
+    if isinstance(raw_value, date):
+        return raw_value.isoformat()
+
+    val = (str(raw_value) if raw_value is not None else '').strip()
+    if not val:
+        raise ValueError("Missing 'date_issued' value")
+
+    date_formats = (
+        '%Y-%m-%d',
+        '%m/%d/%Y',
+        '%d/%m/%Y',
+        '%Y/%m/%d',
+        '%m-%d-%Y',
+        '%d-%m-%Y',
+        '%B %d, %Y',
+        '%b %d, %Y',
+        '%d %B %Y',
+        '%d %b %Y',
+        '%m/%d/%y',
+        '%d/%m/%y',
+    )
+    for fmt in date_formats:
+        try:
+            return datetime.strptime(val, fmt).date().isoformat()
+        except ValueError:
+            continue
+
+    raise ValueError(f"Invalid date_issued format: '{val}'. Expected YYYY-MM-DD (or MM/DD/YYYY).")
 
 
 # ================= BULK UPLOAD BACKGROUND TASK =================
@@ -53,6 +112,7 @@ def run_bulk_upload_task(upload_id, user_id, reader_list):
     import hashlib
 
     User = get_user_model()
+    current_row_num = 0
     
     try:
         upload = BulkUpload.objects.get(pk=upload_id)
@@ -61,7 +121,12 @@ def run_bulk_upload_task(upload_id, user_id, reader_list):
         # Pre-load background image once for the entire batch to save memory/time
         bg_info = _load_background_reader(upload.template)
         
-        for row in reader_list:
+        for idx, raw_row in enumerate(reader_list, start=1):
+            current_row_num = idx
+            row = _normalize_csv_row(raw_row)
+            if not any(row.values()):
+                continue
+
             email_val = (row.get('email') or row.get('recipient_email') or '').strip()
             recipient_email = email_val if email_val else None
             
@@ -69,13 +134,15 @@ def run_bulk_upload_task(upload_id, user_id, reader_list):
             if recipient_email:
                 recipient_user = User.objects.filter(email__iexact=recipient_email).first()
 
+            parsed_date = _parse_date_issued(row.get('date_issued', ''))
+
             cert = Certificate.objects.create(
                 template=upload.template,
                 title=row.get('title', ''),
                 full_name=row.get('full_name', ''),
                 course=row.get('course', ''),
                 issued_by=row.get('issued_by', ''),
-                date_issued=row.get('date_issued', ''),
+                date_issued=parsed_date,
                 created_by=user,
                 owner=recipient_user,
                 recipient_email=recipient_email
@@ -101,13 +168,18 @@ def run_bulk_upload_task(upload_id, user_id, reader_list):
         upload.save(update_fields=['status'])
 
     except Exception as e:
-        print(f"BULK UPLOAD BACKGROUND TASK ERROR: {str(e)}")
+        logger.exception(
+            "BULK UPLOAD BACKGROUND TASK ERROR (upload_id=%s, row=%s): %s",
+            upload_id,
+            current_row_num,
+            str(e),
+        )
         try:
             upload = BulkUpload.objects.get(pk=upload_id)
             upload.status = "FAILED"
             upload.save(update_fields=['status'])
-        except:
-            pass
+        except Exception:
+            logger.exception("Failed to mark BulkUpload %s as FAILED", upload_id)
     finally:
         # Close DB connection in the thread to prevent leakage
         import sys
@@ -741,11 +813,15 @@ def process_bulk_upload(request, pk):
         raise PermissionDenied("You can only process bulk uploads for your department.")
 
     try:
-        # Read CSV and count total rows
-        with upload.csv_file.open() as file:
-            decoded = file.read().decode('utf-8').splitlines()
-            # Convert to list to ensure it's fully read before passing to thread
-            reader_list = list(csv.DictReader(decoded))
+        # Read CSV and count total non-empty rows
+        with upload.csv_file.open('rb') as file:
+            raw_bytes = file.read()
+        decoded_text = _decode_csv_bytes(raw_bytes)
+        reader = csv.DictReader(decoded_text.splitlines())
+        reader_list = [
+            row for row in (_normalize_csv_row(r) for r in reader)
+            if any(row.values())
+        ]
 
         upload.status = "PROCESSING"
         upload.total_records = len(reader_list)
@@ -767,6 +843,7 @@ def process_bulk_upload(request, pk):
         })
 
     except Exception as e:
+        logger.exception("BULK UPLOAD PROCESS ERROR (upload_id=%s): %s", upload.id, str(e))
         # Mark upload as failed in case of error
         upload.status = "FAILED"
         upload.save(update_fields=['status'])
