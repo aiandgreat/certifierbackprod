@@ -1,5 +1,7 @@
 import csv
 from django.core.management.base import BaseCommand
+from django.db.models import Count
+from django.db.models.functions import TruncDate
 from Certifier_App.models import BulkUpload, Certificate
 from Certifier_App.views import (
     _decode_csv_bytes,
@@ -10,8 +12,9 @@ from Certifier_App.views import (
 
 class Command(BaseCommand):
     help = (
-        "Interactively select a BulkUpload CSV file and delete all matching "
-        "Certificates from the database and their PDF copies from S3/Supabase storage."
+        "Interactively delete Certificates (and their S3/Supabase PDF copies) either "
+        "by selecting a BulkUpload CSV file OR by selecting a certificate batch "
+        "(grouped by Template, Title, Date Issued, and Created Date)."
     )
 
     def add_arguments(self, parser):
@@ -20,10 +23,93 @@ class Command(BaseCommand):
             action="store_true",
             help="Preview matching certificates without deleting anything.",
         )
+        parser.add_argument(
+            "--by-batch",
+            action="store_true",
+            help="Select certificates by batch (Template + Title + Date Issued + Created Date) instead of BulkUpload CSV.",
+        )
 
     def handle(self, *args, **options):
         dry_run = options["dry_run"]
+        by_batch = options["by_batch"]
 
+        if not by_batch:
+            self.stdout.write("\nChoose how to select certificates to delete:")
+            self.stdout.write("  [1] By BulkUpload CSV file")
+            self.stdout.write("  [2] By Certificate Batch (Template + Title + Date Issued + Created Date)")
+            mode = input("Enter 1 or 2 (or 'q' to quit): ").strip()
+            if mode.lower() in ("q", "quit", "exit", ""):
+                self.stdout.write("Cancelled.")
+                return
+            if mode == "2":
+                by_batch = True
+            elif mode != "1":
+                self.stderr.write(self.style.ERROR("Invalid selection."))
+                return
+
+        if by_batch:
+            self._handle_by_batch(dry_run)
+        else:
+            self._handle_by_csv(dry_run)
+
+    def _handle_by_batch(self, dry_run):
+        batches = list(
+            Certificate.objects.annotate(created_date=TruncDate("created_at"))
+            .values("template_id", "template__name", "title", "date_issued", "created_date")
+            .annotate(cert_count=Count("id"))
+            .order_by("-created_date", "-cert_count")
+        )
+
+        if not batches:
+            self.stdout.write(self.style.WARNING("No certificates found in the database."))
+            return
+
+        self.stdout.write("\n=== Certificate Batches ===")
+        for idx, b in enumerate(batches, start=1):
+            tpl_name = b["template__name"] or "(No Template)"
+            self.stdout.write(
+                f"  [{idx}] {b['cert_count']} cert(s) | Template: {tpl_name}\n"
+                f"      Title: {b['title'] or '(blank)'} | "
+                f"Date Issued: {b['date_issued']} | Created: {b['created_date']}"
+            )
+
+        self.stdout.write("")
+        selection = input("Enter the batch number to target (or 'q' to quit): ").strip()
+        if selection.lower() in ("q", "quit", "exit", ""):
+            self.stdout.write("Cancelled.")
+            return
+
+        try:
+            choice_idx = int(selection) - 1
+            if choice_idx < 0 or choice_idx >= len(batches):
+                raise ValueError()
+        except ValueError:
+            self.stderr.write(self.style.ERROR("Invalid selection."))
+            return
+
+        batch = batches[choice_idx]
+        matched_certs = list(
+            Certificate.objects.annotate(created_date=TruncDate("created_at")).filter(
+                template_id=batch["template_id"],
+                title=batch["title"],
+                date_issued=batch["date_issued"],
+                created_date=batch["created_date"],
+            )
+        )
+
+        self._confirm_and_delete(
+            matched_certs=matched_certs,
+            summary_lines=[
+                f"  Template           : {batch['template__name'] or '(No Template)'}",
+                f"  Title              : {batch['title'] or '(blank)'}",
+                f"  Date Issued        : {batch['date_issued']}",
+                f"  Created Date       : {batch['created_date']}",
+            ],
+            dry_run=dry_run,
+            upload=None,
+        )
+
+    def _handle_by_csv(self, dry_run):
         uploads = list(
             BulkUpload.objects.select_related("template", "uploaded_by").order_by("-created_at")
         )
@@ -80,7 +166,7 @@ class Command(BaseCommand):
         matched_certs_by_id = {}
         skipped_rows = 0
 
-        for row_num, row in enumerate(rows, start=1):
+        for row in rows:
             try:
                 parsed_date = _parse_date_issued(row.get("date_issued", ""))
             except ValueError:
@@ -104,13 +190,25 @@ class Command(BaseCommand):
                 matched_certs_by_id[cert.pk] = cert
 
         matched_certs = list(matched_certs_by_id.values())
+
+        self._confirm_and_delete(
+            matched_certs=matched_certs,
+            summary_lines=[
+                f"  BulkUpload ID      : {upload.id}",
+                f"  CSV File           : {upload.csv_file.name}",
+                f"  Template           : {upload.template.name if upload.template else 'N/A'}",
+                f"  CSV Rows Parsed    : {len(rows)} (skipped invalid date rows: {skipped_rows})",
+            ],
+            dry_run=dry_run,
+            upload=upload,
+        )
+
+    def _confirm_and_delete(self, matched_certs, summary_lines, dry_run, upload=None):
         pdfs_count = sum(1 for c in matched_certs if c.file and c.file.name)
 
         self.stdout.write("\n=== Match Summary ===")
-        self.stdout.write(f"  BulkUpload ID      : {upload.id}")
-        self.stdout.write(f"  CSV File           : {upload.csv_file.name}")
-        self.stdout.write(f"  Template           : {upload.template.name if upload.template else 'N/A'}")
-        self.stdout.write(f"  CSV Rows Parsed    : {len(rows)} (skipped invalid date rows: {skipped_rows})")
+        for line in summary_lines:
+            self.stdout.write(line)
         self.stdout.write(f"  Matched Certs (DB) : {len(matched_certs)}")
         self.stdout.write(f"  PDFs in Storage    : {pdfs_count}")
 
@@ -176,18 +274,19 @@ class Command(BaseCommand):
             )
         )
 
-        del_upload = input(
-            "\nAlso delete this BulkUpload record and its CSV file from S3? (y/N): "
-        ).strip().lower()
-        if del_upload in ("y", "yes"):
-            if upload.csv_file and upload.csv_file.name:
-                csv_name = upload.csv_file.name
-                csv_storage = upload.csv_file.storage
-                try:
-                    csv_storage.delete(csv_name)
-                    self.stdout.write(f"Deleted CSV from S3: {csv_name}")
-                except Exception as e:
-                    self.stderr.write(self.style.ERROR(f"Failed to delete CSV from S3: {e}"))
-                upload.csv_file = None
-            upload.delete()
-            self.stdout.write(self.style.SUCCESS("BulkUpload record deleted."))
+        if upload is not None:
+            del_upload = input(
+                "\nAlso delete this BulkUpload record and its CSV file from S3? (y/N): "
+            ).strip().lower()
+            if del_upload in ("y", "yes"):
+                if upload.csv_file and upload.csv_file.name:
+                    csv_name = upload.csv_file.name
+                    csv_storage = upload.csv_file.storage
+                    try:
+                        csv_storage.delete(csv_name)
+                        self.stdout.write(f"Deleted CSV from S3: {csv_name}")
+                    except Exception as e:
+                        self.stderr.write(self.style.ERROR(f"Failed to delete CSV from S3: {e}"))
+                    upload.csv_file = None
+                upload.delete()
+                self.stdout.write(self.style.SUCCESS("BulkUpload record deleted."))
